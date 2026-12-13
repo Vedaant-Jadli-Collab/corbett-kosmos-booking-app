@@ -1,0 +1,97 @@
+rules_version = '2';
+
+// Security rules for Corbett Kosmos Capsule House bookings.
+// These run on Google's servers, so nobody can get around them by
+// changing the app: members only see their own bookings, only admins
+// can confirm, cancel, change prices or manage the team, and a night
+// that is held or booked cannot be taken by someone else.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null && request.auth.token.phone_number != null; }
+    function phone() { return request.auth.token.phone_number; }
+    function userPath(p) { return /databases/$(database)/documents/users/$(p); }
+    function cfgPath() { return /databases/$(database)/documents/config/main; }
+    function bookingPath(id) { return /databases/$(database)/documents/bookings/$(id); }
+    function me() { return get(userPath(phone())).data; }
+    function isMember() { return signedIn() && exists(userPath(phone())) && me().active == true; }
+    function isAdmin() { return isMember() && me().role == 'admin'; }
+
+    // A night is free if its booking was cancelled or its hold has run out.
+    function nightFree(n) {
+      return n.status == 'cancelled' || (n.status == 'hold' && n.holdUntil < request.time);
+    }
+    // The booking a night write points to, as it will be after this write.
+    function newBooking() { return getAfter(bookingPath(request.resource.data.bookingId)).data; }
+    function nightMatchesNewBooking() {
+      let b = newBooking();
+      return b.memberId == phone() && b.status == 'hold'
+        && b.unit == request.resource.data.unit
+        && request.resource.data.date >= b.checkIn && request.resource.data.date < b.checkOut;
+    }
+
+    // Capsules, rates and rules. The very first sign-in may create it
+    // together with the first admin account; after that only admins.
+    match /config/{docId} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+      allow create: if signedIn() && docId == 'main' && !exists(cfgPath())
+                    && existsAfter(userPath(phone()));
+    }
+
+    // Team members, keyed by phone number like +919876543210.
+    match /users/{uid} {
+      allow read: if isMember() || (signedIn() && uid == phone());
+      allow write: if isAdmin();
+      // First-time setup only: the first person makes themselves admin.
+      allow create: if signedIn() && uid == phone() && !exists(cfgPath()) && existsAfter(cfgPath())
+                    && request.resource.data.role == 'admin' && request.resource.data.active == true;
+    }
+
+    // Bookings: a member sees and creates only their own.
+    match /bookings/{id} {
+      allow read: if isAdmin() || (isMember() && resource.data.memberId == phone());
+      allow create: if isMember()
+        && request.resource.data.memberId == phone()
+        && request.resource.data.status == 'hold'
+        && request.resource.data.holdUntil > request.time
+        && request.resource.data.holdUntil < request.time + duration.value(49, 'h');
+      // Members may only record the deposit on their own live hold.
+      allow update: if isAdmin() || (isMember()
+        && resource.data.memberId == phone()
+        && resource.data.status == 'hold'
+        && resource.data.holdUntil > request.time
+        && request.resource.data.status == 'paid'
+        && request.resource.data.deposit >= resource.data.minDeposit
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['deposit', 'payMode', 'payRef', 'paidAt', 'status']));
+      allow delete: if isAdmin();
+    }
+
+    // Date-wise room prices (holidays, peak dates). Everyone on the team reads; admins set.
+    match /tariff/{unitId} {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+
+    // Menus and property photos (the files themselves are in Storage).
+    match /media/{id} {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+
+    // One document per capsule per night: the lock that stops double booking.
+    // Everyone on the team can see whether a night is free, held or booked,
+    // but not who booked it.
+    match /nights/{id} {
+      allow read: if isMember();
+      allow create: if isMember() && request.resource.data.status == 'hold' && nightMatchesNewBooking();
+      allow update: if isAdmin() || (isMember() && (
+          (nightFree(resource.data) && request.resource.data.status == 'hold' && nightMatchesNewBooking())
+          || (resource.data.status == 'hold' && request.resource.data.status == 'paid'
+              && request.resource.data.bookingId == resource.data.bookingId
+              && get(bookingPath(resource.data.bookingId)).data.memberId == phone())));
+      allow delete: if isAdmin();
+    }
+  }
+}

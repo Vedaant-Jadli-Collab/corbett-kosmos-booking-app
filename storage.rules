@@ -1,0 +1,26 @@
+rules_version = '2';
+
+// Storage rules for menus and property photos.
+// Team members can view; only admins can upload or delete.
+// Uses your Firestore team list, so Firebase will ask once for
+// permission to let Storage read Firestore — click Allow / Grant.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function phone() { return request.auth.token.phone_number; }
+    function userDoc() { return /databases/(default)/documents/users/$(phone()); }
+    function isMember() {
+      return request.auth != null && request.auth.token.phone_number != null
+        && firestore.exists(userDoc()) && firestore.get(userDoc()).data.active == true;
+    }
+    function isAdmin() { return isMember() && firestore.get(userDoc()).data.role == 'admin'; }
+
+    match /media/{kind}/{file} {
+      allow read: if isMember();
+      allow delete: if isAdmin();
+      allow create, update: if isAdmin()
+        && (kind == 'menu' || kind == 'photo')
+        && request.resource.size < 15 * 1024 * 1024
+        && (request.resource.contentType.matches('image/.*') || request.resource.contentType == 'application/pdf');
+    }
+  }
+}
